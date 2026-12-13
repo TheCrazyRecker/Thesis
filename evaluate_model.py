@@ -39,6 +39,7 @@ import json
 import os
 import re
 import sys
+import time
 from typing import List, Dict, Any
 
 import numpy as np
@@ -477,15 +478,74 @@ def _load_standard_model(model_dir: str):
     return model
 
 
+def _is_pruned_model(model_dir: str) -> bool:
+    """Check if model_dir contains a model saved by prune_model.py."""
+    return os.path.isfile(os.path.join(model_dir, "pruning_config.json"))
+
+
+def _load_pruned_model(model_dir: str):
+    from prune_model import load_pruned_model
+    with open(os.path.join(model_dir, "pruning_config.json")) as f:
+        pcfg = json.load(f)
+    print(f"   Pruned model detected (method={pcfg.get('method')}, "
+          f"ffn_ratio={pcfg.get('ffn_ratio')}, head_ratio={pcfg.get('head_ratio')}, "
+          f"sparsity={pcfg.get('unstructured_sparsity')})")
+    model = load_pruned_model(model_dir)
+    params = sum(p.numel() for p in model.parameters())
+    print(f"   ✅ Model loaded ({params:,} params, {params / 1e6:.1f}M)")
+    return model
+
+
 def load_model(model_dir: str, tokenizer):
     """
     Auto-detect model type and load accordingly.
     Returns a T5ForConditionalGeneration (or compatible) model.
     """
+    if _is_pruned_model(model_dir):
+        return _load_pruned_model(model_dir)
     if _is_student_model(model_dir):
         return _load_student_model(model_dir, tokenizer)
     else:
         return _load_standard_model(model_dir)
+
+
+# ---------------------------------------------------------------------------
+# Efficiency measurement
+# ---------------------------------------------------------------------------
+
+class EnergyMeter:
+    """GPU energy via NVML (pip install nvidia-ml-py). Silently disabled if unavailable."""
+
+    def __init__(self, device):
+        self.handle = None
+        self.start_mj = None
+        if device.type != "cuda":
+            return
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            idx = device.index if device.index is not None else torch.cuda.current_device()
+            self.handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+            self._pynvml = pynvml
+            pynvml.nvmlDeviceGetTotalEnergyConsumption(self.handle)  # check support
+        except Exception as e:
+            print(f"   ⚠️  GPU energy measurement unavailable ({type(e).__name__}: {e})")
+            self.handle = None
+
+    def start(self):
+        if self.handle is not None:
+            self.start_mj = self._pynvml.nvmlDeviceGetTotalEnergyConsumption(self.handle)
+
+    def stop_joules(self):
+        if self.handle is None or self.start_mj is None:
+            return None
+        return (self._pynvml.nvmlDeviceGetTotalEnergyConsumption(self.handle) - self.start_mj) / 1000.0
+
+
+def model_disk_size_mb(model_dir: str) -> float:
+    exts = (".safetensors", ".bin", ".pt")
+    return sum(os.path.getsize(os.path.join(model_dir, f)) for f in os.listdir(model_dir)
+               if f.endswith(exts)) / 1e6
 
 
 # ---------------------------------------------------------------------------
@@ -718,8 +778,32 @@ def main():
     print(f"Evaluation dataset: {len(ds):,} samples")
     print(f"Total batches: {len(dl)}\n")
 
-    # Evaluate
+    # Evaluate (timed; GPU energy if NVML works)
+    energy = EnergyMeter(device)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    energy.start()
+    t_start = time.perf_counter()
     results = evaluate(model, tokenizer, dl, device, args)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elapsed = time.perf_counter() - t_start
+    joules = energy.stop_joules()
+
+    total_params = sum(p.numel() for p in model.parameters())
+    nonzero_params = sum(int((p != 0).sum()) for p in model.parameters())
+    results["efficiency"] = {
+        "total_params": total_params,
+        "nonzero_params": nonzero_params,
+        "disk_size_mb": model_disk_size_mb(args.model_dir),
+        "eval_time_sec": elapsed,
+        "samples_per_sec": len(ds) / elapsed if elapsed > 0 else None,
+        "peak_gpu_mem_mb": torch.cuda.max_memory_allocated() / 1e6 if device.type == "cuda" else None,
+        "gpu_energy_joules": joules,
+        "gpu_energy_joules_per_sample": joules / len(ds) if joules is not None else None,
+        "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+    }
 
     # Save results
     out_dir = os.path.join(args.model_dir, "eval_outputs")
@@ -728,10 +812,12 @@ def main():
 
     # Detect model type for metadata
     is_student = _is_student_model(args.model_dir)
+    is_pruned = _is_pruned_model(args.model_dir)
+    model_kind = "pruned" if is_pruned else ("student" if is_student else "standard_t5")
     results["eval_config"] = {
         "data_path": args.data_path,
         "model_dir": args.model_dir,
-        "model_type": "student" if is_student else "standard_t5",
+        "model_type": model_kind,
         "num_beams": args.num_beams,
         "top_k": args.top_k,
         "batch_size": args.batch_size,
@@ -749,7 +835,7 @@ def main():
     print("=" * 70)
     print("EVALUATION RESULTS")
     print("=" * 70)
-    print(f"Model type:        {'Student (neuroevolved)' if is_student else 'Standard T5'}")
+    print(f"Model type:        {model_kind}")
     print(f"Top-1 Exact Match: {results['exact_match_top1']:.4f}")
     print(f"Top-5 Accuracy:    {results['top_5_accuracy']:.4f}")
     print(f"Top-10 Accuracy:   {results['top_10_accuracy']:.4f}")
@@ -757,6 +843,15 @@ def main():
     print(f"Evaluated Samples: {results['total_samples']:,}")
     print(f"Skipped (err msg): {results['skipped_error_message']:,}")
     print(f"Total in dataset:  {len(ds):,}")
+    eff = results["efficiency"]
+    print(f"Parameters:        {eff['total_params']:,} (non-zero {eff['nonzero_params']:,})")
+    print(f"Disk size:         {eff['disk_size_mb']:.1f} MB")
+    print(f"Eval time:         {eff['eval_time_sec']:.1f} s ({eff['samples_per_sec']:.2f} samples/s)")
+    if eff["peak_gpu_mem_mb"] is not None:
+        print(f"Peak GPU memory:   {eff['peak_gpu_mem_mb']:.0f} MB")
+    if eff["gpu_energy_joules"] is not None:
+        print(f"GPU energy:        {eff['gpu_energy_joules']:.1f} J "
+              f"({eff['gpu_energy_joules_per_sample']:.3f} J/sample)")
     print("=" * 70)
 
     # Print sample predictions
