@@ -129,8 +129,10 @@ class AssertionDataset(Dataset):
 
     def __getitem__(self, idx):
         item = self.data[idx]
-        source = item.get("focal_context", item.get("input", ""))
-        target = item.get("assertion", item.get("target", ""))
+        source = item.get("input_text", item.get("focal_context", item.get("input", "")))
+        target = item.get("assertions", item.get("assertion", item.get("target", "")))
+        if isinstance(target, list):
+            target = target[0] if target else ""
 
         src_enc = self.tokenizer(
             source,
