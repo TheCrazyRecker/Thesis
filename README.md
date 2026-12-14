@@ -20,3 +20,11 @@ python evaluate_model.py --model_dir models/pruned/codet5-small_ffn50_head25 --d
 ```
 
 Other options: `--drop_decoder_layers 3,5` / `--drop_encoder_layers` (remove whole blocks), `--targets decoder` (prune only the decoder), `--importance magnitude`, `--allocation uniform`, and `--unstructured_sparsity 0.5` (global magnitude baseline, no size/speed gain). GPU energy is reported when `nvidia-ml-py` is installed and NVML works.
+
+## Pruning grid search
+
+`run_pruning_grid.py` prunes, fine-tunes and evaluates every configuration in its grid (structured width, depth, combined, unstructured, with and without recovery fine-tuning) and writes one row per configuration to `results/grid_<model>/grid_results.csv`. Grid values and budgets are set in the CONFIGURATION block at the top of the file. Interrupted runs resume where they stopped.
+
+```bash
+python run_pruning_grid.py --model_dir models/codet5-small/best_model
+```
