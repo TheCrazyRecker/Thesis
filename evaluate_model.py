@@ -4,13 +4,14 @@ Evaluate CodeT5 for assertion generation — Assert5 style.
 
 Supports TWO model types:
 1. Standard fine-tuned CodeT5 models (loaded via from_pretrained)
-2. Neuroevolved student models (asymmetric architectures with projection layers)
+2. Pruned models saved by prune_model.py (per-layer shapes rebuilt from
+   `pruning_config.json`)
 
-Detection is automatic: if `architecture_config.json` exists in model_dir,
-it's treated as a student model; otherwise as a standard T5 model.
+Detection is automatic: if `pruning_config.json` exists in model_dir it is
+treated as a pruned model; otherwise as a standard T5 model.
 
 Data format: reads JSONL with pre-formatted `input_text` field (FOCAL <SEP> TEST)
-and `assertions` target.  Matches train_codet5_assertions.py exactly.
+and `assertions` target (a list; the first element is used).
 
 Evaluation with exact matching and normalization:
 1. Collapse multi-line to single line (all whitespace -> single space)
@@ -26,12 +27,16 @@ Metrics:
 - Top-K: best match found in top-K predictions (top-5, top-10)
 - BLEU: token-level similarity score (optional with NLTK)
 
+Efficiency (for comparing pruned models):
+- parameters (total / non-zero), weights size on disk, evaluation time,
+  samples/s, peak GPU memory, GPU energy (if nvidia-ml-py / NVML works)
+
 Usage:
     # Standard T5 model
     python evaluate_model.py --model_dir codet5_finetuned/ --data_path data/splits/test.jsonl
 
-    # Neuroevolved student model (best_model/ subdir from finetune_student.py)
-    python evaluate_model.py --model_dir model/best_model/ --data_path data/splits/test.jsonl
+    # Pruned model (output_dir of prune_model.py)
+    python evaluate_model.py --model_dir models/pruned/codet5-small_ffn50/ --data_path dataset/test.jsonl
 """
 
 import argparse
@@ -53,6 +58,7 @@ from transformers import (
     GenerationConfig,
 )
 
+# so prune_model.py (next to this file) is importable from any working directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------------------
@@ -72,26 +78,9 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Dataset & data-loading helpers
 # ---------------------------------------------------------------------------
-# Try importing from train_codet5_assertions (the original training script).
-# If unavailable, define them locally so this file is self-contained AND still
-# importable by finetune_student.py.
-# ---------------------------------------------------------------------------
-_IMPORTED_FROM_TRAIN = False
-try:
-    from train_codet5_assertions import (
-        AssertionDataset as _AssertionDataset,
-        load_split_dataset as _load_split_dataset,
-    )
-    _IMPORTED_FROM_TRAIN = True
-except ImportError:
-    pass
-
 
 def load_split_dataset(path: str, max_samples: int = None) -> list:
-    """Load a JSONL dataset split. Each line must have 'focal_context' and 'assertion'."""
-    if _IMPORTED_FROM_TRAIN:
-        return _load_split_dataset(path, max_samples=max_samples)
-
+    """Load the first `max_samples` lines of a JSONL split (all lines if None)."""
     data = []
     with open(path, "r") as f:
         for line in f:
@@ -105,21 +94,13 @@ def load_split_dataset(path: str, max_samples: int = None) -> list:
 
 
 class AssertionDataset(Dataset):
-    """Tokenised assertion-generation dataset.
+    """Tokenised assertion-generation dataset (also used by prune_model.py).
 
-    Falls through to the version in ``train_codet5_assertions`` when available
-    so behaviour stays identical; otherwise provides a compatible stand-in.
+    Source: `input_text` (FOCAL <SEP> TEST with <ASSERTION> placeholder).
+    Target: `assertions` (list; first element). Older key names are accepted.
     """
 
-    def __new__(cls, *args, **kwargs):
-        if _IMPORTED_FROM_TRAIN:
-            return _AssertionDataset(*args, **kwargs)
-        return super().__new__(cls)
-
     def __init__(self, data, tokenizer, max_src_length=386, max_tgt_length=64):
-        if _IMPORTED_FROM_TRAIN:
-            # Already constructed by __new__
-            return
         self.data = data
         self.tokenizer = tokenizer
         self.max_src_length = max_src_length
@@ -356,119 +337,6 @@ def tokenize_assertion(assertion: str) -> List[str]:
 # Model loading
 # ---------------------------------------------------------------------------
 
-def _is_student_model(model_dir: str) -> bool:
-    """Check if model_dir contains a neuroevolved student model."""
-    return os.path.isfile(os.path.join(model_dir, "architecture_config.json"))
-
-
-def _load_student_model(model_dir: str, tokenizer):
-    """
-    Reconstruct a neuroevolved student model (including asymmetric projection
-    layers) and load its trained weights.
-
-    Uses lazy imports from finetune_student / student_model to avoid circular
-    imports (finetune_student imports AssertionDataset from *this* file).
-    """
-    from student_model import StudentArchitectureConfig
-    from finetune_student import create_student_model
-
-    # 1. Load architecture config
-    arch_path = os.path.join(model_dir, "architecture_config.json")
-    with open(arch_path, "r") as f:
-        arch_dict = json.load(f)
-    arch_config = StudentArchitectureConfig.from_dict(arch_dict)
-
-    print(f"   Student architecture detected")
-    print(f"     Encoder: {arch_config.encoder_layers}L, {arch_config.encoder_d_model}D, "
-          f"{arch_config.encoder_d_ff}FF, {arch_config.encoder_num_heads}H")
-    print(f"     Decoder: {arch_config.decoder_layers}L, {arch_config.decoder_d_model}D, "
-          f"{arch_config.decoder_d_ff}FF, {arch_config.decoder_num_heads}H")
-    is_asymmetric = arch_config.is_asymmetric()
-    print(f"     Type: {'Asymmetric' if is_asymmetric else 'Symmetric'}")
-
-    # 2. Pre-load state_dict to infer the correct vocab_size from the
-    #    embedding shape.  This handles old checkpoints where
-    #    architecture_config.json didn't store vocab_size.
-    weight_candidates = [
-        "best_model.pt",
-        "student_model.pt",
-        "pytorch_model.bin",
-    ]
-    state_dict = None
-    weights_file = None
-    for fname in weight_candidates:
-        fpath = os.path.join(model_dir, fname)
-        if os.path.isfile(fpath):
-            weights_file = fname
-            state_dict = torch.load(fpath, map_location="cpu")
-            break
-
-    if state_dict is None:
-        try:
-            hf_model = T5ForConditionalGeneration.from_pretrained(model_dir)
-            state_dict = hf_model.state_dict()
-            weights_file = "from_pretrained"
-            del hf_model
-        except Exception as e:
-            raise FileNotFoundError(
-                f"No loadable weights in {model_dir}. "
-                f"Expected one of: {weight_candidates}. Error: {e}"
-            )
-
-    # Infer vocab_size from the saved shared embedding
-    saved_vocab_size = None
-    for key in ("shared.weight", "encoder.embed_tokens.weight",
-                "decoder.embed_tokens.weight"):
-        if key in state_dict:
-            saved_vocab_size = state_dict[key].shape[0]
-            break
-
-    config_vocab = getattr(arch_config, "vocab_size", None)
-    tokenizer_vocab = len(tokenizer)
-
-    # Decide which vocab_size to use:
-    # 1) Saved weights are ground truth (they define the actual model)
-    # 2) Fall back to tokenizer length
-    # 3) Fall back to arch_config
-    if saved_vocab_size is not None:
-        target_vocab = saved_vocab_size
-        if target_vocab != tokenizer_vocab:
-            print(f"   ⚠️ Vocab mismatch: state_dict has {saved_vocab_size}, "
-                  f"tokenizer has {tokenizer_vocab}")
-            print(f"      Using state_dict vocab_size={saved_vocab_size} "
-                  f"(model will be rebuilt to match saved weights)")
-    else:
-        target_vocab = tokenizer_vocab
-
-    # Override arch_config vocab_size so create_student_model uses the right one
-    arch_config.vocab_size = target_vocab
-
-    # 3. Rebuild architecture (creates projection layers, patches forward, etc.)
-    model = create_student_model(arch_config, tokenizer)
-
-    # If saved embedding is larger than tokenizer, resize to match saved weights
-    if saved_vocab_size is not None and saved_vocab_size != len(tokenizer):
-        model.resize_token_embeddings(saved_vocab_size)
-
-    # 4. Load weights
-    print(f"   Loading weights from {weights_file}...")
-    info = model.load_state_dict(state_dict, strict=False)
-    if info.missing_keys:
-        real_missing = [k for k in info.missing_keys
-                        if "embed_tokens" not in k]
-        if real_missing:
-            print(f"   ⚠️ Missing keys: {real_missing[:10]}"
-                  f"{'...' if len(real_missing) > 10 else ''}")
-    if info.unexpected_keys:
-        print(f"   ⚠️ Unexpected keys: {info.unexpected_keys[:10]}"
-              f"{'...' if len(info.unexpected_keys) > 10 else ''}")
-
-    params = sum(p.numel() for p in model.parameters())
-    print(f"   ✅ Student model loaded ({params:,} params, {params / 1e6:.1f}M)")
-
-    return model
-
-
 def _load_standard_model(model_dir: str):
     """Load a standard fine-tuned T5 model via from_pretrained."""
     print(f"   Standard T5 model detected")
@@ -496,17 +364,11 @@ def _load_pruned_model(model_dir: str):
     return model
 
 
-def load_model(model_dir: str, tokenizer):
-    """
-    Auto-detect model type and load accordingly.
-    Returns a T5ForConditionalGeneration (or compatible) model.
-    """
+def load_model(model_dir: str):
+    """Load a pruned model (pruning_config.json present) or a standard T5 model."""
     if _is_pruned_model(model_dir):
         return _load_pruned_model(model_dir)
-    if _is_student_model(model_dir):
-        return _load_student_model(model_dir, tokenizer)
-    else:
-        return _load_standard_model(model_dir)
+    return _load_standard_model(model_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +555,7 @@ def evaluate(model, tokenizer, dataloader, device, args) -> Dict[str, Any]:
 def main():
     ap = argparse.ArgumentParser(description="Evaluate CodeT5 for assertion generation")
     ap.add_argument("--model_dir", "--model", type=str, required=True,
-                    help="Directory containing trained model (standard T5 or student best_model/)")
+                    help="Directory containing the model (standard fine-tuned T5 or prune_model.py output)")
     ap.add_argument("--tokenizer", type=str, default=None,
                     help="Optional: override tokenizer path (defaults to model_dir)")
     ap.add_argument("--data_path", type=str, required=True, help="Path to test.jsonl")
@@ -735,9 +597,9 @@ def main():
 
     tokenizer.model_max_length = max(getattr(tokenizer, "model_max_length", 1024), args.max_src_length * 2)
 
-    # Load model (auto-detects standard T5 vs student)
+    # Load model (auto-detects standard T5 vs pruned)
     print(f"Loading model from {args.model_dir}...")
-    model = load_model(args.model_dir, tokenizer)
+    model = load_model(args.model_dir)
 
     # Use the model's own config values (set during training) if available;
     # only fall back to tokenizer IDs if the model config has None.
@@ -811,9 +673,7 @@ def main():
     out_path = os.path.join(out_dir, "results.json")
 
     # Detect model type for metadata
-    is_student = _is_student_model(args.model_dir)
-    is_pruned = _is_pruned_model(args.model_dir)
-    model_kind = "pruned" if is_pruned else ("student" if is_student else "standard_t5")
+    model_kind = "pruned" if _is_pruned_model(args.model_dir) else "standard_t5"
     results["eval_config"] = {
         "data_path": args.data_path,
         "model_dir": args.model_dir,
